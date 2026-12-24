@@ -27,10 +27,12 @@ const (
 	maxManifestBody = 4 << 20
 	maxRedirects    = 3
 	requestTimeout  = 15 * time.Second
-	manifestAccept  = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+	ociIndex        = "application/vnd.oci.image.index.v1+json"
+	dockerList      = "application/vnd.docker.distribution.manifest.list.v2+json"
+	manifestAccept  = ociIndex + ", " + dockerList + ", application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 )
 
-// Errors returned by ManifestDigest, one per reported reason.
+// Errors returned by ManifestDigest and ServesImages, one per reported reason.
 var (
 	ErrRateLimited        = errors.New("registry rate limit reached")
 	ErrAuthFailed         = errors.New("registry refused the credentials")
@@ -79,6 +81,7 @@ type Client struct {
 
 	mu         sync.Mutex
 	tokens     map[string]string
+	indexes    map[string]bool
 	verified   *http.Transport
 	unverified *http.Transport
 }
@@ -88,68 +91,40 @@ func (c *Client) ManifestDigest(ctx context.Context, ref Ref) (string, error) {
 	if ref.Host == "" || ref.Repository == "" || ref.Tag == "" {
 		return "", ErrNoDigest
 	}
-	insecure := c.Insecure != nil && c.Insecure(ref.Host)
-	schemes := []string{"https"}
-	if insecure {
-		schemes = append(schemes, "http")
+	return withScheme(c, ref.Host, func(scheme string, insecure bool) (string, error) {
+		return c.manifestDigest(ctx, scheme, insecure, ref)
+	})
+}
+
+// withScheme calls try over HTTPS, then over plain HTTP if HTTPS fails and the Docker daemon marks host insecure.
+func withScheme[T any](c *Client, host string, try func(scheme string, insecure bool) (T, error)) (T, error) {
+	insecure := c.Insecure != nil && c.Insecure(host)
+	out, err := try("https", insecure)
+	if insecure && errors.Is(err, ErrUnreachable) {
+		return try("http", insecure)
 	}
-	var lastErr error
-	for _, scheme := range schemes {
-		digest, err := c.manifestDigest(ctx, scheme, insecure, ref)
-		if err == nil || !errors.Is(err, ErrUnreachable) {
-			return digest, err
-		}
-		lastErr = err
-	}
-	return "", lastErr
+	return out, err
 }
 
 func (c *Client) manifestDigest(ctx context.Context, scheme string, insecure bool, ref Ref) (string, error) {
-	u := url.URL{Scheme: scheme, Host: ref.Host, Path: "/v2/" + ref.Repository + "/manifests/" + ref.Tag}
-	manifestURL := u.String()
-	hc := c.httpClient(insecure && scheme == "https")
-	scope := "repository:" + ref.Repository + ":pull"
-	tokenKey := ref.Host + " " + scope
-
-	auth := c.cachedToken(tokenKey)
-	resp, err := c.do(ctx, hc, http.MethodHead, manifestURL, auth)
+	resp, err := c.requestManifest(ctx, http.MethodHead, scheme, insecure, ref, ref.Tag)
 	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		challenge := resp.Header.Get("WWW-Authenticate")
-		drain(resp, maxTokenBody)
-		auth, err = c.authorise(ctx, ref.Host, challenge, scope)
-		if err != nil {
-			return "", err
-		}
-		c.storeToken(tokenKey, auth)
-		resp, err = c.do(ctx, hc, http.MethodHead, manifestURL, auth)
-		if err != nil {
-			return "", err
-		}
-	}
-
-	if err := statusError(resp.StatusCode); err != nil {
-		drain(resp, maxTokenBody)
 		return "", err
 	}
 	digest := resp.Header.Get("Docker-Content-Digest")
 	drain(resp, maxTokenBody)
 	if digestRe.MatchString(digest) {
+		c.noteIndex(digest, resp)
 		return digest, nil
 	}
 
-	resp, err = c.do(ctx, hc, http.MethodGet, manifestURL, auth)
+	resp, err = c.requestManifest(ctx, http.MethodGet, scheme, insecure, ref, ref.Tag)
 	if err != nil {
 		return "", err
 	}
 	defer drain(resp, maxManifestBody)
-	if err := statusError(resp.StatusCode); err != nil {
-		return "", err
-	}
 	if digest := resp.Header.Get("Docker-Content-Digest"); digestRe.MatchString(digest) {
+		c.noteIndex(digest, resp)
 		return digest, nil
 	}
 	h := sha256.New()
@@ -160,7 +135,44 @@ func (c *Client) manifestDigest(ctx context.Context, scheme string, insecure boo
 	if n == 0 || n > maxManifestBody {
 		return "", ErrNoDigest
 	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+	digest = "sha256:" + hex.EncodeToString(h.Sum(nil))
+	c.noteIndex(digest, resp)
+	return digest, nil
+}
+
+// requestManifest asks for the manifest under reference, a tag or a digest, and answers one authentication challenge.
+// The caller must drain the response.
+func (c *Client) requestManifest(ctx context.Context, method, scheme string, insecure bool, ref Ref, reference string) (*http.Response, error) {
+	u := url.URL{Scheme: scheme, Host: ref.Host, Path: "/v2/" + ref.Repository + "/manifests/" + reference}
+	manifestURL := u.String()
+	hc := c.httpClient(insecure && scheme == "https")
+	scope := "repository:" + ref.Repository + ":pull"
+	tokenKey := ref.Host + " " + scope
+
+	resp, err := c.do(ctx, hc, method, manifestURL, c.cachedToken(tokenKey))
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		challenge := resp.Header.Get("WWW-Authenticate")
+		drain(resp, maxTokenBody)
+		auth, err := c.authorise(ctx, ref.Host, challenge, scope)
+		if err != nil {
+			return nil, err
+		}
+		c.storeToken(tokenKey, auth)
+		resp, err = c.do(ctx, hc, method, manifestURL, auth)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := statusError(resp.StatusCode); err != nil {
+		drain(resp, maxTokenBody)
+		return nil, err
+	}
+	return resp, nil
 }
 
 func statusError(code int) error {
@@ -372,6 +384,26 @@ func (c *Client) storeToken(key, auth string) {
 		c.tokens = make(map[string]string)
 	}
 	c.tokens[key] = auth
+}
+
+// noteIndex remembers digest if the registry says it is an index, which lists one image per platform.
+func (c *Client) noteIndex(digest string, resp *http.Response) {
+	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	if mediaType = strings.TrimSpace(mediaType); mediaType != ociIndex && mediaType != dockerList {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.indexes == nil {
+		c.indexes = make(map[string]bool)
+	}
+	c.indexes[digest] = true
+}
+
+func (c *Client) isIndex(digest string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.indexes[digest]
 }
 
 func basicAuth(username, password string) string {

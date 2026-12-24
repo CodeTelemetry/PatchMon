@@ -6228,7 +6228,7 @@ Set `rdp-proxy-enabled` back to `false` in `config.yml` and restart the agent se
 
 ### Docker Image Update Check (`docker_update_check`) {#docker-image-update-check-docker_update_check}
 
-Controls the Docker image update check. The check asks each image's registry which image its tag points at now and compares that with the image on the host, so PatchMon can show **Update available**, **Up to date** and the other statuses described in the Admin Guide (Docker Inventory Tour, Image Update Checks). It only requests the image digest: it never pulls an image, and the requests do not count towards Docker Hub pull rate limits. It does not look for newer version tags.
+Controls the Docker image update check. The check asks each image's registry which image its tag points at now and compares that with the image on the host, so PatchMon can show **Update available**, **Up to date** and the other statuses described in the Admin Guide (Docker Inventory Tour, Image Update Checks). It never pulls an image. Requesting the digest does not count towards Docker Hub pull rate limits, but when a multi-platform tag has a new digest the agent also reads one or two manifests, once, and Docker Hub counts those. It does not look for newer version tags.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|

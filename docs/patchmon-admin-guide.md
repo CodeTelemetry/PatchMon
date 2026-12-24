@@ -2848,7 +2848,7 @@ Below, two lists:
 - **Hosts with this image**: every host that has the image, whether or not a container uses it.
 - **Containers using this image**: every container across the fleet referencing this image, with its update status.
 
-An update check table lists, for each host, the status, the digest of the image on the host, the digest the registry returned, the reason when the result is **Unknown**, and when the check ran. Digests are shortened; hover to see the full value.
+An update check table lists, for each host, the status, the digest of the image on the host, the digest the registry returned, the reason when the result is **Unknown**, and when the check ran. Digests are shortened; hover to see the full value. They are the digests of the tag, which cover every platform the tag offers, so they can differ while the status is **Up to date** if only the images for other platforms have changed.
 
 #### Volume detail: `/docker/volumes/:id`
 
@@ -2867,7 +2867,8 @@ PatchMon tells you when the tag a container runs, such as `nginx:1.27` or `postg
 The agent on each host does the checking, not the PatchMon server:
 
 - For every tagged image on the host, the agent asks the image's registry which image the tag points at now (its digest) and compares it with the digest of the copy on the host.
-- It only asks for the digest. It does not pull or download the image, and the requests do not count towards Docker Hub's pull rate limits.
+- A tag that offers several platforms, such as amd64 and arm64, gets a new digest when any one of them is rebuilt. If the digest is new, the agent also reads the tag's manifest list and reports an update only when the image for the same platform as the copy on the host has changed. With the containerd image store this needs Docker 28 or later.
+- It does not pull or download the image. Asking for a digest does not count towards Docker Hub's pull rate limits. Reading a manifest does, so the agent does that only for a new digest of a multi-platform tag: one manifest, or two when Docker uses its classic image store. It remembers the answer until the agent restarts.
 - It uses the host's own network connection and the registry logins already on the host (from `docker login`), so private registries work wherever Docker itself can pull. Credentials are never sent to PatchMon.
 - Each image is checked once per run even when several containers use it.
 
@@ -2907,7 +2908,7 @@ Reasons for an **Unknown** result:
 | The registry could not be reached | The host has no outbound HTTPS access to the registry, DNS fails, or a proxy or firewall is in the way. |
 | An authentication method the agent does not support | The registry asked for a login scheme other than the standard token or basic login. |
 | Served over plain HTTP and not marked insecure | The registry has no HTTPS. Add it to `insecure-registries` in the Docker daemon configuration on the host, as you would to pull from it. |
-| The registry did not return a digest | The registry answered without identifying the image, or the local image has no digest for this repository. |
+| The registry did not return a digest | The registry answered without identifying the image, the tag no longer offers the platform of the copy on the host, or the local image has no digest for this repository. |
 
 When an image moves to **Update available** on a host, PatchMon raises a `container_image_update_available` event once for that host and image. It does not repeat on later checks while the update is still outstanding.
 
