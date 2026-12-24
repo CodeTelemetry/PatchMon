@@ -68,7 +68,9 @@ func (d *Integration) CheckImageUpdates(ctx context.Context, agentVersion string
 		UserAgent:   "patchmon-agent/" + agentVersion,
 	}
 
-	results := runImageChecks(ctx, planImageChecks(images, d.pinnedDigests(ctx)), resolver)
+	targets := planImageChecks(images, d.pinnedDigests(ctx))
+	results := runImageChecks(ctx, targets, resolver)
+	d.checkPlatforms(ctx, targets, results, resolver)
 	resolver.CloseIdleConnections()
 	if len(results) > models.MaxImageCheckResults {
 		d.logger.WithField("results", len(results)).Warn("Too many Docker images to report, truncating update check results")
